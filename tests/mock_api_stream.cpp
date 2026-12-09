@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <iostream>
 #include <vector>
+#include <future>
+#include <chrono>
+#include <thread>
 
 namespace {
 sdrplay_api_DevParamsT dp{};
@@ -122,6 +125,20 @@ int main()
         assert(d.activateStream(s)==0);
         assert(d.deactivateStream(s)==0);
     }
+    // A second setup is a second ownership reference, not another Init.
+    auto *same=d.setupStream(SOAPY_SDR_RX,"CS16");
+    assert(same==s);
+    d.closeStream(same);
+    assert(d.activateStream(s)==0);
+    // A blocking reader is woken by deactivate (not left at its long timeout).
+    auto reader=std::async(std::launch::async,[&] {
+        int fl=0; long long ts=0; short temp[2]={}; void *buf[]={temp};
+        return d.readStream(s,buf,1,fl,ts,3000000);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    assert(d.deactivateStream(s)==0);
+    assert(reader.wait_for(std::chrono::milliseconds(250))==std::future_status::ready);
+    assert(reader.get()==SOAPY_SDR_TIMEOUT);
     d.closeStream(s);
     setenv("SOAPY_SDRPLAY_USB_MODE","isochronous",1);
     s=d.setupStream(SOAPY_SDR_RX,"CF32");
@@ -130,7 +147,11 @@ int main()
     std::vector<float> f(2*65536);void *fb[]={f.data()};
     assert(d.readStream(s,fb,65536,flags,stamp,1000)==65536);
     assert(f[0]==0.5f && f[1]==-0.25f);
+    sdrplay_api_EventParamsT event{};
+    callbacks.EventCbFn(sdrplay_api_DeviceRemoved,sdrplay_api_Tuner_A,&event,context);
+    assert(d.readStream(s,fb,1,flags,stamp,1000)==SOAPY_SDR_STREAM_ERROR);
     assert(d.deactivateStream(s)==0);
+    assert(d.activateStream(s)==SOAPY_SDR_STREAM_ERROR);
     d.closeStream(s);
     std::cout<<"Actual driver mock: CS16, CF32, overflow, restart, API errors, 100 cycles PASS\n";
 }

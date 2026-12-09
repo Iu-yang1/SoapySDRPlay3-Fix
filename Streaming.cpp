@@ -355,6 +355,7 @@ int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
     if (!anotherActive && apiSession.running && stopApiLocked() != 0)
         return SOAPY_SDR_STREAM_ERROR;
     {
+        std::lock_guard<std::mutex> reader(s->anotherMutex);
         std::lock_guard<std::mutex> lock(s->mutex);
         s->discardQueued();
         s->overflowEvent = false;
@@ -433,7 +434,6 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
                              const long timeoutUs)
 {
     auto *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
-    std::lock_guard<std::mutex> lock(sdrplay_stream->anotherMutex);
     if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
     if (!sdrplay_stream->active.load()) {
         std::unique_lock<std::mutex> wait(sdrplay_stream->mutex);
@@ -443,6 +443,9 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
         if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
         if (!sdrplay_stream->active.load()) return SOAPY_SDR_TIMEOUT;
     }
+    std::lock_guard<std::mutex> lock(sdrplay_stream->anotherMutex);
+    if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
+    if (!sdrplay_stream->active.load()) return SOAPY_SDR_TIMEOUT;
     flags = 0;
     if (sdrplay_stream->reset.load() && sdrplay_stream->nElems) {
         releaseReadBuffer(stream, sdrplay_stream->currentHandle);

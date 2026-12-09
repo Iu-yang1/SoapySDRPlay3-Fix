@@ -27,7 +27,7 @@
 #include "SoapySDRPlay.hpp"
 #include <iostream>
 #include <cstdlib>
-#include <limits>
+#include <memory>
 
 std::vector<std::string> SoapySDRPlay::getStreamFormats(const int direction, const size_t channel) const
 {
@@ -327,10 +327,11 @@ void SoapySDRPlay::closeStream(SoapySDR::Stream *stream)
     if (--_streamsRefCount[s->channel] > 0) return;
     const int rc = stopStreamLocked(s);
     if (rc) SoapySDR_log(SOAPY_SDR_ERROR, "BG5JSU closeStream: API stop failed; next activation must retry stop");
+    std::unique_ptr<SoapySDRPlayStream> retired;
     {
         std::lock_guard<std::mutex> pin(callbackMutex);
         _streams[s->channel] = nullptr;
-        delete s;
+        retired.reset(s);
     }
 }
 
@@ -361,7 +362,7 @@ int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
         s->overflowEvent = false;
         s->reset = false;
         s->health.newSession();
-        s->slotFrames = std::max(1u, bufferElems / std::max(1u, (unsigned int)chParams->ctrlParams.decimation.decimationFactor));
+        s->slotFrames = std::max(1u, bufferElems / std::max(1u, static_cast<unsigned int>(chParams->ctrlParams.decimation.decimationFactor)));
         s->active = true; // Init can call the callback before returning.
         s->cond.notify_all();
     }
@@ -398,7 +399,7 @@ int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
     lastUsbMode = mode;
     SoapySDR_logf(SOAPY_SDR_INFO, "BG5JSU requested USB mode %s", mode.c_str());
     const int rc = apiSession.start([&]() {
-        auto err = sdrplay_api_Init(device.dev, &cbFns, (void *)this);
+        auto err = sdrplay_api_Init(device.dev, &cbFns, this);
         if (err != sdrplay_api_Success)
         {
             SoapySDR_logf(SOAPY_SDR_ERROR, "BG5JSU Init failed: %s", sdrplay_api_GetErrorString(err));
@@ -456,7 +457,8 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
     // are elements left in the buffer? if not, do a new read.
     if (sdrplay_stream->nElems == 0)
     {
-        int ret = this->acquireReadBuffer(stream, sdrplay_stream->currentHandle, (const void **)&sdrplay_stream->currentBuff, flags, timeNs, timeoutUs);
+        const void *acquired[1] = {nullptr};
+        int ret = this->acquireReadBuffer(stream, sdrplay_stream->currentHandle, acquired, flags, timeNs, timeoutUs);
 
         if (ret < 0)
         {
@@ -464,6 +466,7 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
             //SoapySDR_logf(SOAPY_SDR_WARNING, "readStream() failed: %s", SoapySDR_errToStr(ret));
             return ret;
         }
+        sdrplay_stream->currentBuff = static_cast<const short *>(acquired[0]);
         sdrplay_stream->nElems = ret;
     }
 
@@ -511,7 +514,7 @@ int SoapySDRPlay::getDirectAccessBufferAddrs(SoapySDR::Stream *stream, const siz
     SoapySDRPlayStream *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
     std::lock_guard <std::mutex> lockA(sdrplay_stream->mutex);
     // always write to buffs[0] since each stream can have only one rx/channel
-    buffs[0] = (void *)sdrplay_stream->buffs[handle].data();
+    buffs[0] = sdrplay_stream->buffs[handle].data();
     return 0;
 }
 

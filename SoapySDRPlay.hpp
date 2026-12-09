@@ -362,7 +362,7 @@ public:
         std::atomic_uint slotFrames{65536};
         StreamHealth health;
         void discardQueued();
-        short *currentBuff = nullptr;
+        const short *currentBuff = nullptr;
         bool overflowEvent = false;
         std::atomic_size_t nElems{0};
         size_t currentHandle = 0;

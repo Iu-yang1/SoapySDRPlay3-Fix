@@ -1,0 +1,79 @@
+name: RSP1 recovery
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  aislop-review:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pinned code-quality scanner (report only)
+        run: npx --yes aislop@0.24.0 scan --json
+        continue-on-error: true
+  mock-lifecycle:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: g++ -std=c++11 -Wall -Wextra -Werror -I. tests/stream_health.cpp -o /tmp/stream-health && /tmp/stream-health
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        bulk: ['ON', 'OFF']
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libsoapysdr-dev libusb-1.0-0-dev cmake g++ pkg-config
+      - name: Extract pinned OpenRSP SDK without installing its service
+        run: |
+          curl -fL --retry 3 https://openrsp.dev/downloads/openrsp_3.15.2-49_amd64.deb -o /tmp/openrsp.deb
+          echo 'd1a17afea855cd02248ac54472f1c2fcf16152fd8a7268bad3a8fb350b4029eb  /tmp/openrsp.deb' | sha256sum -c -
+          dpkg-deb -x /tmp/openrsp.deb /tmp/openrsp
+          header=$(find /tmp/openrsp -name sdrplay_api.h -print -quit)
+          lib=$(find /tmp/openrsp -type f -name 'libsdrplay_api.so*' -print -quit)
+          test -n "$header" && test -n "$lib"
+          if [ "$(basename "$lib")" != libsdrplay_api.so.3 ]; then ln -sfn "$(basename "$lib")" "$(dirname "$lib")/libsdrplay_api.so.3"; fi
+          echo "SDK_INCLUDE=$(dirname "$header")" >> "$GITHUB_ENV"
+          echo "SDK_LIBRARY=$lib" >> "$GITHUB_ENV"
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTREAMING_USB_MODE_BULK=${{ matrix.bulk }} -DRF_GAIN_IN_MENU=ON -DLIBSDRPLAY_INCLUDE_DIRS="$SDK_INCLUDE" -DLIBSDRPLAY_LIBRARIES="$SDK_LIBRARY"
+      - run: cmake --build build --parallel 2
+      - name: Run actual driver against simulated API
+        run: |
+          bulk_flag=; if [ "${{ matrix.bulk }}" = ON ]; then bulk_flag=-DSTREAMING_USB_MODE_BULK=1; fi
+          g++ -std=c++11 -pthread $bulk_flag -DRF_GAIN_IN_MENU=1 -I. -I"$SDK_INCLUDE" tests/mock_api_stream.cpp Settings.cpp Streaming.cpp sdrplay_api.cpp -lSoapySDR "$SDK_LIBRARY" -Wl,-rpath,"$(dirname "$SDK_LIBRARY")" -o /tmp/mock-stream
+          LD_LIBRARY_PATH="$(dirname "$SDK_LIBRARY")" /tmp/mock-stream
+      - name: Syntax-check real hardware probe
+        run: g++ -std=c++11 -Wall -Wextra tests/hardware_recovery.cpp -lSoapySDR -o /tmp/hardware-recovery
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soapy-rsp1-bulk-${{ matrix.bulk }}
+          path: build/libsdrPlaySupport.so
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && contains(github.event.head_commit.message, '[release v0.5.3-bg5jsu.1]')
+    needs: [mock-lifecycle, build, aislop-review]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: soapy-rsp1-bulk-ON
+          path: release/bulk
+      - uses: actions/download-artifact@v4
+        with:
+          name: soapy-rsp1-bulk-OFF
+          path: release/iso
+      - name: Publish source and Linux x86_64 build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          cp release/bulk/libsdrPlaySupport.so dist/libsdrPlaySupport-ubuntu24-x86_64-bulk.so
+          cp release/iso/libsdrPlaySupport.so dist/libsdrPlaySupport-ubuntu24-x86_64-isochronous.so
+          (cd dist && sha256sum *.so > SHA256SUMS)
+          gh release create v0.5.3-bg5jsu.1 --target "$GITHUB_SHA" --title "SoapySDRPlay3-Fix 0.5.3-bg5jsu.1" --notes-file docs/release-v0.5.3-bg5jsu.1.md dist/*

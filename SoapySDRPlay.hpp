@@ -38,6 +38,9 @@
 #include <algorithm>
 #include <set>
 #include <unordered_map>
+#include <deque>
+#include <chrono>
+#include "StreamHealth.hpp"
 
 #include <sdrplay_api.h>
 
@@ -261,7 +264,7 @@ public:
      ******************************************************************/
 
     class SoapySDRPlayStream;
-    void rx_callback(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, size_t channel);
+    void dispatchRx(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, unsigned int reset, size_t channel);
 
     void ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner, sdrplay_api_EventParamsT *params);
 
@@ -378,11 +381,22 @@ private:
     static std::unordered_map<std::string, sdrplay_api_DeviceT*> selectedRSPDevices;
 
     // RX callback reporting changes to gain reduction, frequency, sample rate
-    int gr_changed;
-    int rf_changed;
-    int fs_changed;
+    std::atomic_int gr_changed{0};
+    std::atomic_int rf_changed{0};
+    std::atomic_int fs_changed{0};
     // event callback reporting device is unavailable
-    bool device_unavailable;
+    std::atomic_bool device_unavailable;
+    std::mutex callbackMutex;
+    StreamSession apiSession;
+    std::string requestedUsbMode = "auto";
+    std::string lastUsbMode;
+    int stopStreamLocked(SoapySDRPlayStream *stream);
+    int stopApiLocked();
+    void logStreamHealth(SoapySDRPlayStream *stream);
+    void dualRx(SoapySDRPlayStream *stream, short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int count, unsigned int reset, size_t channel);
+    // RSP1 path retains the exact hardware-tested 8 x 65536 configuration.
+    static constexpr unsigned int singleBufferElems = 65536;
+    static constexpr size_t singleNumBuffers = 8;
     const int updateTimeout = 500;   // 500ms timeout for updates
 
 public:
@@ -396,83 +410,50 @@ public:
     class SoapySDRPlayStream
     {
     public:
-        SoapySDRPlayStream(const std::vector<size_t> &channels, size_t numBuffers,
-                           unsigned long bufferLength);
+        SoapySDRPlayStream(size_t channel, size_t numBuffers, unsigned long bufferLength);
         ~SoapySDRPlayStream(void);
 
-        /// One channel's ring of buffers.
-        ///
-        /// Every ring is filled by its own tuner callback and advanced by the
-        /// same rule, so slot n holds the same stretch of time on every channel
-        /// of the stream. That is what a two channel read hands back: the two
-        /// tuners of an RSPduo deliver their samples in matched pairs, and
-        /// partitioning both rings identically keeps the pairing intact all the
-        /// way to the caller's buffers.
-        class Channel
-        {
-        public:
-            Channel(size_t numBuffers, unsigned long bufferLength);
-
-            std::vector<std::vector<short> > buffs;
-            /// what the tuner called the first sample of each slot, which is
-            /// what the two rings are checked against each other with
-            std::vector<unsigned int> firstSampleNum;
-            /// Whether this channel is still waiting for a slot boundary to
-            /// start filling at.
-            ///
-            /// Set while the ring holds nothing, so that a slot never begins in
-            /// the middle of one. Both tuners then start the same slot at the
-            /// same sample even though a packet that straddles the boundary is
-            /// not split the same way on each of them - see rx_callback().
-            bool awaitingBoundary;
-            size_t tail;
-            /// number of buffers filled and not yet read
-            size_t count;
-            /// where readStream() has got to inside the acquired buffer
-            short *currentBuff;
-        };
-
-        /// Where a device channel sits in this stream, or -1 when it is not in it.
-        int indexOf(size_t channel) const;
-
-        /// How many complete buffers every channel has - the reader can only
-        /// take a slot that all of them have finished with.
-        size_t readyCount(void) const;
-
-        /// Whether every channel's slot starts at the same sample number.
-        bool slotsAligned(size_t slot) const;
-
-        /// Throws away everything buffered on every channel. Only ever called
-        /// from a callback that is standing at a block boundary - see
-        /// drainPending.
-        void drain(void);
-
-        /// The device channels this stream carries, in the order readStream()
-        /// fills the caller's buffers.
+        size_t channel;
         std::vector<size_t> channels;
-        std::vector<Channel> chans;
+        struct DualChannel {
+            std::vector<std::vector<short>> buffs;
+            std::vector<unsigned int> first;
+            size_t tail = 0, count = 0;
+            bool awaitingBoundary = true;
+            const short *current = nullptr;
+            StreamHealth health;
+        };
+        std::vector<DualChannel> dual;
+        std::vector<bool> held;
+        size_t dualHead = 0;
+        size_t deliveredCallbacks = 0;
+        bool drainPending = false;
+        size_t dualReady() const;
+        bool dualAligned(size_t handle) const;
+        bool dualHasHeld() const;
+        void dualDrain();
+        void dualInit(size_t slots, size_t reserve);
+        void dualRelease(size_t handle);
 
         std::mutex mutex;
         std::condition_variable cond;
 
-        size_t      head;
-        bool overflowEvent;
-        std::atomic_size_t nElems;
-        size_t currentHandle;
-        std::atomic_bool reset;
-
-        /// A drop asked for by the reader and carried out by the callbacks.
-        ///
-        /// Dropping what is buffered from the reader's side would leave the
-        /// rings holding different blocks: the callbacks of one set arrive one
-        /// after the other, so a drop in the middle of a set takes a block off
-        /// one channel that the others have already been given. They would
-        /// come back from it a whole block apart and stay there. So the reader
-        /// only asks, and the drop happens where the callbacks line up again.
-        bool drainPending;
-        /// how many of this set of per channel callbacks have arrived; zero is
-        /// the boundary between one block and the next
-        size_t delivered;
+        std::vector<std::vector<short> > buffs;
+        // 0 free, 1 filling, 2 ready, 3 held by a reader.
+        std::vector<unsigned char> slots;
+        std::deque<size_t> ready;
+        size_t tail = 0;
+        std::atomic_bool active{false};
+        bool shortFormat = true;
+        unsigned int wordShorts = 1;
+        std::atomic_uint slotFrames{65536};
+        StreamHealth health;
+        void discardQueued();
+        const short *currentBuff = nullptr;
+        bool overflowEvent = false;
+        std::atomic_size_t nElems{0};
+        size_t currentHandle = 0;
+        std::atomic_bool reset{false};
 
         // fv
         std::mutex anotherMutex;

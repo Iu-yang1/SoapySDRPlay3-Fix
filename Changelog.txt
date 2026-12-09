@@ -1,5 +1,10 @@
-Unreleased
+Release 0.5.3-bg5jsu.1 (2026-12-09)
 ==========================
+
+- Real API Init/Uninit, idempotent activation, safe FIFO ownership and timeout diagnostics.
+- Runtime USB bulk/isochronous selection. RSP1 single-stream buffer geometry retains tested 65536 frames / 8 slots.
+- Preserve upstream RSPduo independent settings and sample-aligned paired reception (20480 frames / 24 slots).
+- Add simulated API tests, hardware probe and CI. Hardware validation covers the RSP1 baseline d35f12e, not RSPduo or the integrated release.
 
 - True dual channel operation for the RSPduo in Dual Tuner mode: one stream
   carrying both tuners, sample aligned, and per channel control of gain, AGC,

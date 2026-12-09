@@ -25,6 +25,7 @@
  */
 
 #include "SoapySDRPlay.hpp"
+#include <sstream>
 
 namespace {
 
@@ -102,17 +103,6 @@ SoapySDRPlay::SoapySDRPlay(const SoapySDR::Kwargs &args)
     // change the default AGC set point to -30dBfs
     chParams->ctrlParams.agc.setPoint_dBfs = -30;
 
-    // process additional device string arguments
-    for (std::pair<std::string, std::string> arg : args) {
-        // ignore 'driver', 'label', 'mode', 'serial', and 'soapy'
-        if (arg.first == "driver" || arg.first == "label" ||
-            arg.first == "mode" || arg.first == "serial" ||
-            arg.first == "soapy") {
-            continue;
-        }
-        writeSetting(arg.first, arg.second);
-    }
-
     // streaming settings
     // this may change later according to format
     shortsPerWord = 1;
@@ -128,6 +118,17 @@ SoapySDRPlay::SoapySDRPlay(const SoapySDR::Kwargs &args)
 
     device_unavailable = false;
 
+    // process additional device string arguments
+    for (std::pair<std::string, std::string> arg : args) {
+        // ignore 'driver', 'label', 'mode', 'serial', and 'soapy'
+        if (arg.first == "driver" || arg.first == "label" ||
+            arg.first == "mode" || arg.first == "serial" ||
+            arg.first == "soapy") {
+            continue;
+        }
+        writeSetting(arg.first, arg.second);
+    }
+
     cacheKey = serNo;
     if (hwVer == SDRPLAY_RSPduo_ID) cacheKey += "@" + args.at("mode");
     SoapySDRPlay_getClaimedSerials().insert(cacheKey);
@@ -136,7 +137,9 @@ SoapySDRPlay::SoapySDRPlay(const SoapySDR::Kwargs &args)
 SoapySDRPlay::~SoapySDRPlay(void)
 {
     SoapySDRPlay_getClaimedSerials().erase(cacheKey);
+    for (size_t i=0;i<2;++i) while (_streams[i]) closeStream(reinterpret_cast<SoapySDR::Stream *>(_streams[i]));
     std::lock_guard <std::mutex> lock(_general_state_mutex);
+    if (apiSession.running) stopApiLocked();
 
     releaseDevice();
 
@@ -922,8 +925,16 @@ void SoapySDRPlay::setSampleRate(const int direction, const size_t channel, cons
        }
        if (reasonForUpdate != sdrplay_api_Update_None)
        {
-          if (_streams[0]) { _streams[0]->reset = true; }
-          if (_streams[1]) { _streams[1]->reset = true; }
+          for (size_t i=0;i<2;++i) {
+              auto *s=_streams[i];
+              if (!s || (i==1 && s==_streams[0])) continue;
+              std::lock_guard<std::mutex> lock(s->mutex);
+              const unsigned int frames=s->dual.empty()?singleBufferElems:bufferElems;
+              s->slotFrames=std::max(1u,frames/std::max(1u,decM));
+              s->discardQueued();
+              s->reset=true;
+              s->cond.notify_all();
+          }
           if (streamActive)
           {
              // beware that when the fs change crosses the boundary between
@@ -1669,12 +1680,27 @@ SoapySDR::ArgInfoList SoapySDRPlay::getSettingInfo(void) const
        setArgs.push_back(HDRArg);
     }
 
+    SoapySDR::ArgInfo usbMode;
+    usbMode.key = "usb_transfer_mode";
+    usbMode.value = "auto";
+    usbMode.name = "USB transfer mode";
+    usbMode.description = "Applied on the next hardware stream activation";
+    usbMode.type = SoapySDR::ArgInfo::STRING;
+    usbMode.options = {"auto", "bulk", "isochronous"};
+    setArgs.push_back(usbMode);
     return setArgs;
 }
 
 void SoapySDRPlay::writeSetting(const std::string &key, const std::string &value)
 {
    std::lock_guard <std::mutex> lock(_general_state_mutex);
+
+   if (key == "usb_transfer_mode") {
+       if (value != "auto" && value != "bulk" && value != "isochronous")
+           throw std::invalid_argument("usb_transfer_mode: expected auto, bulk or isochronous");
+       requestedUsbMode = value;
+       return;
+   }
 
    // Every channel the device has, which in Dual Tuner mode is both of them:
    // most of these settings are the tuner's rather than the receiver's, and an
@@ -1690,6 +1716,7 @@ void SoapySDRPlay::writeSetting(const int direction, const size_t channel,
                                 const std::string &key, const std::string &value)
 {
    if (direction != SOAPY_SDR_RX) return;
+   if (key == "usb_transfer_mode") { writeSetting(key,value); return; }
 
    std::lock_guard <std::mutex> lock(_general_state_mutex);
 
@@ -1952,6 +1979,39 @@ std::string SoapySDRPlay::readSetting(const std::string &key) const
 {
     std::lock_guard <std::mutex> lock(_general_state_mutex);
 
+    if (key == "usb_transfer_mode") return requestedUsbMode;
+    if (key == "stream_health") {
+        std::ostringstream out;
+        out << "api_running=" << apiSession.running
+            << " unavailable=" << device_unavailable.load()
+            << " init_attempts=" << apiSession.initAttempts
+            << " init_success=" << apiSession.initSuccesses
+            << " uninit_attempts=" << apiSession.uninitAttempts
+            << " uninit_success=" << apiSession.uninitSuccesses
+            << " requested_mode=" << requestedUsbMode
+            << " last_api_mode=" << lastUsbMode;
+        for (size_t i=0;i<2;++i) {
+            auto *s=_streams[i]; if(!s || (i==1 && s==_streams[0])) continue;
+            std::lock_guard<std::mutex> streamLock(s->mutex);
+            if (!s->dual.empty()) {
+                for(size_t j=0;j<s->dual.size();++j) {
+                    const auto &h=s->dual[j].health;
+                    out<<" channel="<<s->channels[j]<<" active="<<s->active.load()<<" callbacks="<<h.callbacks<<" samples="<<h.samples<<" read_delivered="<<h.delivered<<" overflow_dropped="<<h.dropped<<" raw_sequence_discontinuities="<<h.discontinuities<<" last_callback_ms="<<h.ageMs()<<" fifo_ready="<<s->dualReady();
+                }
+                continue;
+            }
+            out << " channel=" << s->channel << " active=" << s->active.load()
+                << " callbacks=" << s->health.callbacks
+                << " samples=" << s->health.samples
+                << " read_delivered=" << s->health.delivered
+                << " overflow_dropped=" << s->health.dropped
+                << " raw_sequence_discontinuities=" << s->health.discontinuities
+                << " last_callback_ms=" << s->health.ageMs()
+                << " fifo_ready=" << s->ready.size();
+        }
+        return out.str();
+    }
+
     // The first channel, which is the only one on everything but an RSPduo in
     // Dual Tuner mode - and there the device wide writeSetting() has put the
     // same value on both tuners anyway.
@@ -1962,6 +2022,7 @@ std::string SoapySDRPlay::readSetting(const int direction, const size_t channel,
                                       const std::string &key) const
 {
     if (direction != SOAPY_SDR_RX) return "";
+    if (key == "usb_transfer_mode" || key == "stream_health") return readSetting(key);
 
     std::lock_guard <std::mutex> lock(_general_state_mutex);
 

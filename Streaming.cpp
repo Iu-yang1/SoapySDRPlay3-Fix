@@ -187,6 +187,11 @@ void SoapySDRPlay::ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSele
         // the application can be closed gracefully
         SoapySDR_log(SOAPY_SDR_ERROR, "Device has been removed. Stopping.");
         device_unavailable = true;
+        std::lock_guard<std::mutex> pin(callbackMutex);
+        for (auto *s : _streams) if (s) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->cond.notify_all();
+        }
     }
     else if (eventId == sdrplay_api_RspDuoModeChange)
     {
@@ -196,6 +201,11 @@ void SoapySDRPlay::ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSele
             // so that the application can be closed gracefully
             SoapySDR_log(SOAPY_SDR_ERROR, "Master stream has been removed. Stopping.");
             device_unavailable = true;
+        std::lock_guard<std::mutex> pin(callbackMutex);
+        for (auto *s : _streams) if (s) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->cond.notify_all();
+        }
         }
     }
 }
@@ -352,6 +362,7 @@ int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
         s->health.newSession();
         s->slotFrames = std::max(1u, bufferElems / std::max(1u, (unsigned int)chParams->ctrlParams.decimation.decimationFactor));
         s->active = true; // Init can call the callback before returning.
+        s->cond.notify_all();
     }
     if (anotherActive) return 0;
 
@@ -424,8 +435,20 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
     auto *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
     std::lock_guard<std::mutex> lock(sdrplay_stream->anotherMutex);
     if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
-    if (!sdrplay_stream->active.load()) return SOAPY_SDR_TIMEOUT;
+    if (!sdrplay_stream->active.load()) {
+        std::unique_lock<std::mutex> wait(sdrplay_stream->mutex);
+        sdrplay_stream->cond.wait_for(wait, std::chrono::microseconds(timeoutUs), [&] {
+            return sdrplay_stream->active.load() || device_unavailable.load();
+        });
+        if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
+        if (!sdrplay_stream->active.load()) return SOAPY_SDR_TIMEOUT;
+    }
     flags = 0;
+    if (sdrplay_stream->reset.load() && sdrplay_stream->nElems) {
+        releaseReadBuffer(stream, sdrplay_stream->currentHandle);
+        sdrplay_stream->nElems = 0;
+        sdrplay_stream->currentBuff = nullptr;
+    }
     // are elements left in the buffer? if not, do a new read.
     if (sdrplay_stream->nElems == 0)
     {

@@ -17,7 +17,11 @@ hardware release. No OpenRSP, kernel, USB controller or OpenWebRX+ changes.
 - Set SOAPY_SDRPLAY_USB_MODE=bulk or isochronous in the connector's process
   environment; default is selected by the original CMake option.
 - tests/stream_health.cpp exercises the production session/health helper with
-  simulated Init/Uninit failures and repeated cycles; not a full fake SDK.
+  simulated Init/Uninit failures and repeated cycles. tests/mock_api_stream.cpp
+  runs the actual driver against simulated API entry points and exercises
+  CS16/CF32, held buffer overflow, failed Init/Uninit, and restart.
+- The old baseline also receives an API lock RAII fix equivalent to upstream
+  5cf0fe9. Device removal wakes readers and returns a stream error.
 
 Build on the DragonOS VM using its installed SDK:
 ```sh
@@ -36,3 +40,11 @@ During a stall preserve USBMON and journal evidence before further changes.
 Recovery success requires new IQ and actual decoded signals, not just Init OK.
 Run a fixed-profile 24 h test and repeated deactivate/activate cycles.
 The original cause of the stall remains unproven.
+
+Hardware test (with OpenWebRX stopped):
+
+```sh
+g++ -std=c++11 tests/hardware_recovery.cpp -lSoapySDR -o /tmp/hardware-recovery
+SOAPY_SDRPLAY_USB_MODE=bulk /tmp/hardware-recovery 14075000 500000 20 5
+```
+The probe checks actual CF32 sample delivery across repeated activation cycles.

@@ -64,17 +64,6 @@ SoapySDRPlay::SoapySDRPlay(const SoapySDR::Kwargs &args)
     // change the default AGC set point to -30dBfs
     chParams->ctrlParams.agc.setPoint_dBfs = -30;
 
-    // process additional device string arguments
-    for (std::pair<std::string, std::string> arg : args) {
-        // ignore 'driver', 'label', 'mode', 'serial', and 'soapy'
-        if (arg.first == "driver" || arg.first == "label" ||
-            arg.first == "mode" || arg.first == "serial" ||
-            arg.first == "soapy") {
-            continue;
-        }
-        writeSetting(arg.first, arg.second);
-    }
-
     // streaming settings
     // this may change later according to format
     shortsPerWord = 1;
@@ -89,6 +78,17 @@ SoapySDRPlay::SoapySDRPlay(const SoapySDR::Kwargs &args)
     streamActive = false;
 
     device_unavailable = false;
+
+    // process additional device string arguments
+    for (std::pair<std::string, std::string> arg : args) {
+        // ignore 'driver', 'label', 'mode', 'serial', and 'soapy'
+        if (arg.first == "driver" || arg.first == "label" ||
+            arg.first == "mode" || arg.first == "serial" ||
+            arg.first == "soapy") {
+            continue;
+        }
+        writeSetting(arg.first, arg.second);
+    }
 
     cacheKey = serNo;
     if (hwVer == SDRPLAY_RSPduo_ID) cacheKey += "@" + args.at("mode");
@@ -838,7 +838,9 @@ void SoapySDRPlay::setSampleRate(const int direction, const size_t channel, cons
        if (reasonForUpdate != sdrplay_api_Update_None)
        {
           for (auto *s : _streams) if (s) {
+              std::lock_guard<std::mutex> lock(s->mutex);
               s->slotFrames = std::max(1u, bufferElems / std::max(1u, decM));
+              s->discardQueued();
               s->reset = true;
               s->cond.notify_all();
           }
@@ -2043,7 +2045,18 @@ void SoapySDRPlay::selectDevice(sdrplay_api_TunerSelectT tuner,
     // retrieve hwVer and serNo by API
     unsigned int nDevs = 0;
 
-    sdrplay_api_LockDeviceApi();
+    struct ApiLock {
+        bool held = false;
+        ApiLock() {
+            if (sdrplay_api_LockDeviceApi() != sdrplay_api_Success)
+                throw std::runtime_error("LockDeviceApi failed");
+            held = true;
+        }
+        ~ApiLock() { if (held) sdrplay_api_UnlockDeviceApi(); }
+        void unlock() {
+            if (held) { sdrplay_api_UnlockDeviceApi(); held = false; }
+        }
+    } apiLock;
     sdrplay_api_DeviceT rspDevs[SDRPLAY_MAX_DEVICES];
     sdrplay_api_GetDevices(&rspDevs[0], &nDevs, SDRPLAY_MAX_DEVICES);
 
@@ -2118,13 +2131,12 @@ void SoapySDRPlay::selectDevice(sdrplay_api_TunerSelectT tuner,
     err = sdrplay_api_SelectDevice(&device);
     if (err != sdrplay_api_Success)
     {
-        sdrplay_api_UnlockDeviceApi();
         SoapySDR_logf(SOAPY_SDR_ERROR, "SelectDevice Error: %s", sdrplay_api_GetErrorString(err));
         throw std::runtime_error("SelectDevice() failed");
     }
     selectedRSPDevices[rspDeviceId] = &device;
 
-    sdrplay_api_UnlockDeviceApi();
+    apiLock.unlock();
 
     // Enable (= sdrplay_api_DbgLvl_Verbose) API calls tracing,
     // but only for debug purposes due to its performance impact.

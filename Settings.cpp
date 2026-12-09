@@ -98,7 +98,10 @@ SoapySDRPlay::SoapySDRPlay(const SoapySDR::Kwargs &args)
 SoapySDRPlay::~SoapySDRPlay(void)
 {
     SoapySDRPlay_getClaimedSerials().erase(cacheKey);
+    for (size_t i = 0; i < 2; ++i)
+        while (_streams[i]) closeStream(reinterpret_cast<SoapySDR::Stream *>(_streams[i]));
     std::lock_guard <std::mutex> lock(_general_state_mutex);
+    if (apiSession.running) stopApiLocked();
 
     releaseDevice();
 
@@ -834,8 +837,11 @@ void SoapySDRPlay::setSampleRate(const int direction, const size_t channel, cons
        }
        if (reasonForUpdate != sdrplay_api_Update_None)
        {
-          if (_streams[0]) { _streams[0]->reset = true; }
-          if (_streams[1]) { _streams[1]->reset = true; }
+          for (auto *s : _streams) if (s) {
+              s->slotFrames = std::max(1u, bufferElems / std::max(1u, decM));
+              s->reset = true;
+              s->cond.notify_all();
+          }
           if (streamActive)
           {
              // beware that when the fs change crosses the boundary between

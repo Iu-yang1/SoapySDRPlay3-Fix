@@ -1,0 +1,38 @@
+# BG5JSU RSP1 recovery experiment
+
+Baseline: 6cc3131 (the deployed module). This branch deliberately excludes
+the later RSPduo two-channel rewrite. It is a test candidate, not a validated
+hardware release. No OpenRSP, kernel, USB controller or OpenWebRX+ changes.
+
+- setup/close own handles; activate/deactivate are idempotent; the last active
+  channel performs actual API Uninit. A failed Uninit is logged and retried
+  before another Init. StopPending is reported, not spun on indefinitely.
+- Callback pointer lifetime is protected; API calls are outside callback locks.
+  Direct buffer handles must be returned before close, as required by the
+  caller's stream lifetime contract.
+- Fixed-slot FIFO separates filling, ready and acquired buffers; unread/held
+  buffers cannot be overwritten. CF32 conversion uses memcpy.
+- Timeout log includes callback age/count, received/delivered/dropped samples,
+  raw sequence discontinuities (not proof of RF sample loss), and ready slots.
+- Set SOAPY_SDRPLAY_USB_MODE=bulk or isochronous in the connector's process
+  environment; default is selected by the original CMake option.
+- tests/stream_health.cpp exercises the production session/health helper with
+  simulated Init/Uninit failures and repeated cycles; not a full fake SDK.
+
+Build on the DragonOS VM using its installed SDK:
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTREAMING_USB_MODE_BULK=ON -DRF_GAIN_IN_MENU=ON
+cmake --build build -j$(nproc)
+```
+
+Run standalone mock test:
+```sh
+g++ -std=c++11 -Wall -Wextra -Werror -I. tests/stream_health.cpp -o /tmp/stream-health && /tmp/stream-health
+```
+
+Stop OpenWebRX+ before replacing the module; back up the working Bulk module
+to a new path. Check ldd, start the service, verify logs for BG5JSU API Init OK.
+During a stall preserve USBMON and journal evidence before further changes.
+Recovery success requires new IQ and actual decoded signals, not just Init OK.
+Run a fixed-profile 24 h test and repeated deactivate/activate cycles.
+The original cause of the stall remains unproven.

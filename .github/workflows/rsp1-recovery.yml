@@ -1,0 +1,35 @@
+name: RSP1 recovery
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  mock-lifecycle:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: g++ -std=c++11 -Wall -Wextra -Werror -I. tests/stream_health.cpp -o /tmp/stream-health && /tmp/stream-health
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        bulk: ['ON', 'OFF']
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libsoapysdr-dev libusb-1.0-0-dev cmake g++ pkg-config
+      - name: Extract pinned OpenRSP SDK without installing its service
+        run: |
+          curl -fL --retry 3 https://openrsp.dev/downloads/openrsp_3.15.2-46_amd64.deb -o /tmp/openrsp.deb
+          echo 'e595053280ca7f7d863a952ac0b00d1c4c16c33343e7622a436764a98dc6a40f  /tmp/openrsp.deb' | sha256sum -c -
+          dpkg-deb -x /tmp/openrsp.deb /tmp/openrsp
+          header=$(find /tmp/openrsp -name sdrplay_api.h -print -quit)
+          lib=$(find /tmp/openrsp -type f -name 'libsdrplay_api.so*' -print -quit)
+          test -n "$header" && test -n "$lib"
+          echo "SDK_INCLUDE=$(dirname "$header")" >> "$GITHUB_ENV"
+          echo "SDK_LIBRARY=$lib" >> "$GITHUB_ENV"
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTREAMING_USB_MODE_BULK=${{ matrix.bulk }} -DRF_GAIN_IN_MENU=ON -DLIBSDRPLAY_INCLUDE_DIRS="$SDK_INCLUDE" -DLIBSDRPLAY_LIBRARIES="$SDK_LIBRARY"
+      - run: cmake --build build --parallel 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soapy-rsp1-bulk-${{ matrix.bulk }}
+          path: build/libsdrPlaySupport.so

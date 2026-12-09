@@ -38,6 +38,9 @@
 #include <algorithm>
 #include <set>
 #include <unordered_map>
+#include <deque>
+#include <chrono>
+#include "StreamHealth.hpp"
 
 #include <sdrplay_api.h>
 
@@ -235,7 +238,7 @@ public:
      ******************************************************************/
 
     class SoapySDRPlayStream;
-    void rx_callback(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, SoapySDRPlayStream *stream);
+    void dispatchRx(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, unsigned int reset, size_t channel);
 
     void ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner, sdrplay_api_EventParamsT *params);
 
@@ -315,11 +318,16 @@ private:
     static std::unordered_map<std::string, sdrplay_api_DeviceT*> selectedRSPDevices;
 
     // RX callback reporting changes to gain reduction, frequency, sample rate
-    int gr_changed;
-    int rf_changed;
-    int fs_changed;
+    std::atomic_int gr_changed{0};
+    std::atomic_int rf_changed{0};
+    std::atomic_int fs_changed{0};
     // event callback reporting device is unavailable
-    bool device_unavailable;
+    std::atomic_bool device_unavailable;
+    std::mutex callbackMutex;
+    StreamSession apiSession;
+    int stopStreamLocked(SoapySDRPlayStream *stream);
+    int stopApiLocked();
+    void logStreamHealth(SoapySDRPlayStream *stream);
     const int updateTimeout = 500;   // 500ms timeout for updates
 
 public:
@@ -342,15 +350,21 @@ public:
         std::condition_variable cond;
 
         std::vector<std::vector<short> > buffs;
-        size_t      head;
-        size_t      tail;
-        /// number of in-flight buffers
-        size_t      count;
-        short *currentBuff;
-        bool overflowEvent;
-        std::atomic_size_t nElems;
-        size_t currentHandle;
-        std::atomic_bool reset;
+        // 0 free, 1 filling, 2 ready, 3 held by a reader.
+        std::vector<unsigned char> slots;
+        std::deque<size_t> ready;
+        size_t tail = 0;
+        std::atomic_bool active{false};
+        bool shortFormat = true;
+        unsigned int wordShorts = 1;
+        std::atomic_uint slotFrames{65536};
+        StreamHealth health;
+        void discardQueued();
+        short *currentBuff = nullptr;
+        bool overflowEvent = false;
+        std::atomic_size_t nElems{0};
+        size_t currentHandle = 0;
+        std::atomic_bool reset{false};
 
         // fv
         std::mutex anotherMutex;

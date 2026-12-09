@@ -26,6 +26,8 @@
 
 #include "SoapySDRPlay.hpp"
 #include <iostream>
+#include <cstdlib>
+#include <limits>
 
 std::vector<std::string> SoapySDRPlay::getStreamFormats(const int direction, const size_t channel) const
 {
@@ -58,14 +60,14 @@ static void _rx_callback_A(short *xi, short *xq, sdrplay_api_StreamCbParamsT *pa
                            unsigned int numSamples, unsigned int reset, void *cbContext)
 {
     SoapySDRPlay *self = (SoapySDRPlay *)cbContext;
-    return self->rx_callback(xi, xq, params, numSamples, self->_streams[0]);
+    self->dispatchRx(xi, xq, params, numSamples, reset, 0);
 }
 
 static void _rx_callback_B(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
                            unsigned int numSamples, unsigned int reset, void *cbContext)
 {
     SoapySDRPlay *self = (SoapySDRPlay *)cbContext;
-    return self->rx_callback(xi, xq, params, numSamples, self->_streams[1]);
+    self->dispatchRx(xi, xq, params, numSamples, reset, 1);
 }
 
 static void _ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner,
@@ -75,85 +77,80 @@ static void _ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tu
     return self->ev_callback(eventId, tuner, params);
 }
 
-void SoapySDRPlay::rx_callback(short *xi, short *xq,
-                               sdrplay_api_StreamCbParamsT *params,
-                               unsigned int numSamples,
-                               SoapySDRPlayStream *stream)
+void SoapySDRPlay::dispatchRx(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
+                              unsigned int numSamples, unsigned int reset, size_t channel)
 {
-    if (stream == 0) {
-        return;
-    }
+    // Pin the stream until the callback has finished. Never hold this lock across API calls.
+    std::lock_guard<std::mutex> pin(callbackMutex);
+    auto *stream = _streams[channel];
+    if (!stream || !stream->active.load()) return;
     std::lock_guard<std::mutex> lock(stream->mutex);
+    if (!stream->active.load()) return;
 
-    if (gr_changed == 0 && params->grChanged != 0)
+    if (params->grChanged) gr_changed = params->grChanged;
+    if (params->rfChanged) rf_changed = params->rfChanged;
+    if (params->fsChanged) fs_changed = params->fsChanged;
+    stream->health.observe(params->firstSampleNum, numSamples, reset || params->fsChanged);
+    if (reset || params->fsChanged)
     {
-        gr_changed = params->grChanged;
+        stream->discardQueued();
+        stream->reset = true;
     }
-    if (rf_changed == 0 && params->rfChanged != 0)
+    const size_t words = 2 * stream->wordShorts;
+    const size_t target = std::max<size_t>(1, stream->slotFrames.load()) * words;
+    size_t consumed = 0;
+    while (consumed < numSamples)
     {
-        rf_changed = params->rfChanged;
-    }
-    if (fs_changed == 0 && params->fsChanged != 0)
-    {
-        fs_changed = params->fsChanged;
-    }
-
-    if (stream->count == numBuffers)
-    {
-        stream->overflowEvent = true;
-        return;
-    }
-
-    int spaceReqd = numSamples * elementsPerSample * shortsPerWord;
-    if ((stream->buffs[stream->tail].size() + spaceReqd) >= (bufferLength / chParams->ctrlParams.decimation.decimationFactor))
-    {
-       // increment the tail pointer and buffer count
-       stream->tail = (stream->tail + 1) % numBuffers;
-       stream->count++;
-
-       auto &buff = stream->buffs[stream->tail];
-       if (stream->count == numBuffers && (size_t) spaceReqd > buff.capacity() - buff.size())
-       {
-           stream->overflowEvent = true;
-           return;
-       }
-
-       // notify readStream()
-       stream->cond.notify_one();
-    }
-
-    // get current fill buffer
-    auto &buff = stream->buffs[stream->tail];
-
-    // we do not reallocate here, as we only resize within
-    // the buffers capacity
-    buff.resize(buff.size() + spaceReqd);
-
-    // copy into the buffer queue
-    unsigned int i = 0;
-
-    if (useShort)
-    {
-       short *dptr = buff.data();
-       dptr += (buff.size() - spaceReqd);
-       for (i = 0; i < numSamples; i++)
-       {
-           *dptr++ = xi[i];
-           *dptr++ = xq[i];
+        size_t slot = stream->tail;
+        if (stream->slots[slot] >= 2)
+        {
+            // An acquired slot is never overwritten, even on overflow.
+            stream->overflowEvent = true;
+            stream->health.dropped += numSamples - consumed;
+            stream->cond.notify_all();
+            return;
+        }
+        auto &buff = stream->buffs[slot];
+        if (buff.size() >= target)
+        {
+            stream->slots[slot] = 2;
+            stream->ready.push_back(slot);
+            stream->tail = (slot + 1) % numBuffers;
+            stream->cond.notify_one();
+            continue;
+        }
+        stream->slots[slot] = 1;
+        const size_t take = std::min<size_t>(numSamples - consumed, (target - buff.size()) / words);
+        if (!take) break;
+        const size_t offset = buff.size();
+        buff.resize(offset + take * words);
+        if (stream->shortFormat)
+        {
+            short *dst = buff.data() + offset;
+            for (size_t i = 0; i < take; ++i)
+            {
+                *dst++ = xi[consumed+i];
+                *dst++ = xq[consumed+i];
+            }
+        }
+        else
+        {
+            // memcpy avoids writing floats through a short object's alias.
+            for (size_t i = 0; i < take; ++i)
+            {
+                float iq[2] = {xi[consumed+i] / 32768.0f, xq[consumed+i] / 32768.0f};
+                std::memcpy(buff.data() + offset + i*words, iq, sizeof(iq));
+            }
+        }
+        consumed += take;
+        if (buff.size() == target)
+        {
+            stream->slots[slot] = 2;
+            stream->ready.push_back(slot);
+            stream->tail = (slot + 1) % numBuffers;
+            stream->cond.notify_one();
         }
     }
-    else
-    {
-       float *dptr = (float *)buff.data();
-       dptr += ((buff.size() - spaceReqd) / shortsPerWord);
-       for (i = 0; i < numSamples; i++)
-       {
-          *dptr++ = (float)xi[i] / 32768.0f;
-          *dptr++ = (float)xq[i] / 32768.0f;
-       }
-    }
-
-    return;
 }
 
 void SoapySDRPlay::ev_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner, sdrplay_api_EventParamsT *params)
@@ -215,10 +212,7 @@ SoapySDRPlay::SoapySDRPlayStream::SoapySDRPlayStream(size_t channel,
 
     this->channel = channel;
 
-    // clear async fifo counts
-    tail = 0;
-    head = 0;
-    count = 0;
+    slots.assign(numBuffers, 0);
 
     // allocate buffers
     buffs.resize(numBuffers);
@@ -227,6 +221,15 @@ SoapySDRPlay::SoapySDRPlayStream::SoapySDRPlayStream(size_t channel,
 
 SoapySDRPlay::SoapySDRPlayStream::~SoapySDRPlayStream()
 {
+}
+
+void SoapySDRPlay::SoapySDRPlayStream::discardQueued()
+{
+    ready.clear();
+    for (size_t i = 0; i < slots.size(); ++i)
+        if (slots[i] != 3) { slots[i] = 0; buffs[i].clear(); }
+    for (size_t i = 0; i < slots.size(); ++i)
+        if (slots[i] == 0) { tail = i; break; }
 }
 
 SoapySDR::Stream *SoapySDRPlay::setupStream(const int direction,
@@ -242,155 +245,173 @@ SoapySDR::Stream *SoapySDRPlay::setupStream(const int direction,
        throw std::runtime_error("setupStream invalid channel selection");
     }
 
-    // check the format
-    if (format == "CS16")
+    if (direction != SOAPY_SDR_RX || (format != "CS16" && format != "CF32"))
+        throw std::runtime_error("setupStream: RX CS16 or CF32 required");
+    const size_t channel = channels.empty() ? 0 : channels.front();
+    std::lock_guard<std::mutex> state(_general_state_mutex);
+    std::lock_guard<std::mutex> pin(callbackMutex);
+    auto *s = _streams[channel];
+    if (s && s->shortFormat != (format == "CS16"))
+        throw std::runtime_error("setupStream: close previous stream before changing format");
+    if (!s)
     {
-        useShort = true;
-        shortsPerWord = 1;
-        bufferLength = bufferElems * elementsPerSample * shortsPerWord;
-        SoapySDR_log(SOAPY_SDR_INFO, "Using format CS16.");
+        const unsigned int words = format == "CS16" ? 1 : sizeof(float)/sizeof(short);
+        s = new SoapySDRPlayStream(channel, numBuffers, bufferElems*elementsPerSample*words);
+        s->shortFormat = format == "CS16";
+        s->wordShorts = words;
+        _streams[channel] = s;
     }
-    else if (format == "CF32")
-    {
-        useShort = false;
-        shortsPerWord = sizeof(float) / sizeof(short);
-        bufferLength = bufferElems * elementsPerSample * shortsPerWord;  // allocate enough space for floats instead of shorts
-        SoapySDR_log(SOAPY_SDR_INFO, "Using format CF32.");
-    }
-    else
-    {
-        throw std::runtime_error( "setupStream invalid format '" + format +
-                                  "' -- Only CS16 or CF32 are supported by the SoapySDRPlay module.");
-    }
+    ++_streamsRefCount[channel]; // ownership belongs to setup/close, not activation
+    SoapySDR_logf(SOAPY_SDR_INFO, "Using format %s.", format.c_str());
+    return reinterpret_cast<SoapySDR::Stream *>(s);
+}
 
-    // default is channel 0
-    size_t channel = channels.size() == 0 ? 0 : channels.at(0);
-    SoapySDRPlayStream *sdrplay_stream = _streams[channel];
-    if (sdrplay_stream == 0)
+int SoapySDRPlay::stopApiLocked()
+{
+    const int result = apiSession.stop([&]() {
+        const auto err = sdrplay_api_Uninit(device.dev);
+        if (err != sdrplay_api_Success)
+        {
+            SoapySDR_logf(SOAPY_SDR_ERROR, "BG5JSU Uninit failed: %s", sdrplay_api_GetErrorString(err));
+            return SOAPY_SDR_STREAM_ERROR;
+        }
+        SoapySDR_log(SOAPY_SDR_INFO, "BG5JSU API Uninit OK");
+        return 0;
+    });
+    streamActive = apiSession.running;
+    return result;
+}
+
+int SoapySDRPlay::stopStreamLocked(SoapySDRPlayStream *s)
+{
     {
-        sdrplay_stream = new SoapySDRPlayStream(channel, numBuffers, bufferLength);
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->active = false;
+        s->cond.notify_all();
     }
-    return reinterpret_cast<SoapySDR::Stream *>(sdrplay_stream);
+    // A reader in wait_for has been woken. Quiesce readStream before discarding its fragment.
+    {
+        std::lock_guard<std::mutex> reader(s->anotherMutex);
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (s->nElems && s->slots[s->currentHandle] == 3)
+        {
+            s->slots[s->currentHandle] = 0;
+            s->buffs[s->currentHandle].clear();
+        }
+        s->nElems = 0;
+        s->currentBuff = nullptr;
+        s->discardQueued();
+        s->overflowEvent = false;
+        s->reset = false;
+    }
+    for (auto *other : _streams)
+        if (other && other->active.load()) return 0;
+    return stopApiLocked();
 }
 
 void SoapySDRPlay::closeStream(SoapySDR::Stream *stream)
 {
-    std::lock_guard <std::mutex> lock(_general_state_mutex);
-
-    SoapySDRPlayStream *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
-
-    bool deleteStream = false;
-    int activeStreams = 0;
-    for (int i = 0; i < 2; ++i)
+    std::lock_guard<std::mutex> state(_general_state_mutex);
+    auto *s = reinterpret_cast<SoapySDRPlayStream *>(stream);
+    if (!s || _streams[s->channel] != s) return;
+    if (--_streamsRefCount[s->channel] > 0) return;
+    const int rc = stopStreamLocked(s);
+    if (rc) SoapySDR_log(SOAPY_SDR_ERROR, "BG5JSU closeStream: API stop failed; next activation must retry stop");
     {
-        if (_streams[i] == sdrplay_stream)
-        {
-            _streamsRefCount[i]--;
-            if (_streamsRefCount[i] == 0)
-            {
-                _streams[i] = 0;
-                deleteStream = true;
-            }
-        }
-        activeStreams += _streamsRefCount[i];
-    }
-
-    if (deleteStream)
-    {
-        // notify readStream()
-        sdrplay_stream->cond.notify_one();
-        delete sdrplay_stream;
-    }
-    if (activeStreams == 0)
-    {
-        while (true)
-        {
-            sdrplay_api_ErrT err;
-            err = sdrplay_api_Uninit(device.dev);
-            if (err != sdrplay_api_StopPending)
-            {
-                break;
-            }
-            SoapySDR_logf(SOAPY_SDR_WARNING, "Please close RSPduo slave device first. Trying again in %d seconds", uninitRetryDelay);
-            std::this_thread::sleep_for(std::chrono::seconds(uninitRetryDelay));
-        }
-        streamActive = false;
+        std::lock_guard<std::mutex> pin(callbackMutex);
+        _streams[s->channel] = nullptr;
+        delete s;
     }
 }
 
 size_t SoapySDRPlay::getStreamMTU(SoapySDR::Stream *stream) const
 {
-    // is a constant in practice
     return bufferElems;
 }
 
-int SoapySDRPlay::activateStream(SoapySDR::Stream *stream,
-                                 const int flags,
-                                 const long long timeNs,
-                                 const size_t numElems)
+int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
+                                 const long long timeNs, const size_t numElems)
 {
-    if (flags != 0)
+    if (flags != 0 || numElems != 0) return SOAPY_SDR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> state(_general_state_mutex);
+    auto *s = reinterpret_cast<SoapySDRPlayStream *>(stream);
+    if (!s || _streams[s->channel] != s) return SOAPY_SDR_STREAM_ERROR;
+    if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
+    if (s->active.load()) return 0;
+    bool anotherActive = false;
+    for (auto *other : _streams)
+        if (other && other->active.load()) anotherActive = true;
+    // A previous Uninit failure is not an active application stream.
+    if (!anotherActive && apiSession.running && stopApiLocked() != 0)
+        return SOAPY_SDR_STREAM_ERROR;
     {
-        SoapySDR_log(SOAPY_SDR_ERROR, "error in activateStream() - flags != 0");
-        return SOAPY_SDR_NOT_SUPPORTED;
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->discardQueued();
+        s->overflowEvent = false;
+        s->reset = false;
+        s->health.newSession();
+        s->slotFrames = std::max(1u, bufferElems / std::max(1u, (unsigned int)chParams->ctrlParams.decimation.decimationFactor));
+        s->active = true; // Init can call the callback before returning.
     }
+    if (anotherActive) return 0;
 
-    SoapySDRPlayStream *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
-
-    sdrplay_stream->reset = true;
-    sdrplay_stream->nElems = 0;
-    _streams[sdrplay_stream->channel] = sdrplay_stream;
-    _streamsRefCount[sdrplay_stream->channel]++;
-
-    if (streamActive)
-    {
-        return 0;
-    }
-
-    sdrplay_api_ErrT err;
-
-    std::lock_guard <std::mutex> lock(_general_state_mutex);
-
-    // Enable (= sdrplay_api_DbgLvl_Verbose) API calls tracing,
-    // but only for debug purposes due to its performance impact.
     sdrplay_api_DebugEnable(device.dev, sdrplay_api_DbgLvl_Disable);
-    //sdrplay_api_DebugEnable(device.dev, sdrplay_api_DbgLvl_Verbose);
-
     chParams->tunerParams.dcOffsetTuner.dcCal = 4;
     chParams->tunerParams.dcOffsetTuner.speedUp = 0;
     chParams->tunerParams.dcOffsetTuner.trackTime = 63;
-
     sdrplay_api_CallbackFnsT cbFns;
     cbFns.StreamACbFn = _rx_callback_A;
     cbFns.StreamBCbFn = _rx_callback_B;
     cbFns.EventCbFn = _ev_callback;
-
-#ifdef STREAMING_USB_MODE_BULK
-    SoapySDR_log(SOAPY_SDR_INFO, "Using streaming USB mode bulk.");
-    deviceParams->devParams->mode = sdrplay_api_BULK;
-#endif
-
-    err = sdrplay_api_Init(device.dev, &cbFns, (void *)this);
-    if (err != sdrplay_api_Success)
+    // Runtime override is read at activation. Default remains the build setting.
+    const char *env = std::getenv("SOAPY_SDRPLAY_USB_MODE");
+    std::string mode = env ? env : "";
+    if (mode.empty())
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "error in activateStream() - Init() failed: %s", sdrplay_api_GetErrorString(err));
-        return SOAPY_SDR_NOT_SUPPORTED;
+#ifdef STREAMING_USB_MODE_BULK
+        mode = "bulk";
+#else
+        mode = "isochronous";
+#endif
     }
-
-    streamActive = true;
-
-    return 0;
+    if (mode != "bulk" && mode != "isochronous")
+    {
+        s->active = false;
+        SoapySDR_log(SOAPY_SDR_ERROR, "SOAPY_SDRPLAY_USB_MODE must be bulk or isochronous");
+        return SOAPY_SDR_STREAM_ERROR;
+    }
+    // Slave devices may not expose device-level parameters.
+    if (deviceParams->devParams)
+        deviceParams->devParams->mode = mode == "bulk" ? sdrplay_api_BULK : sdrplay_api_ISOCH;
+    SoapySDR_logf(SOAPY_SDR_INFO, "BG5JSU requested USB mode %s", mode.c_str());
+    const int rc = apiSession.start([&]() {
+        auto err = sdrplay_api_Init(device.dev, &cbFns, (void *)this);
+        if (err != sdrplay_api_Success)
+        {
+            SoapySDR_logf(SOAPY_SDR_ERROR, "BG5JSU Init failed: %s", sdrplay_api_GetErrorString(err));
+            return SOAPY_SDR_STREAM_ERROR;
+        }
+        SoapySDR_log(SOAPY_SDR_INFO, "BG5JSU API Init OK");
+        return 0;
+    });
+    streamActive = apiSession.running;
+    if (rc)
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->active = false;
+        s->discardQueued();
+        s->cond.notify_all();
+    }
+    return rc;
 }
 
 int SoapySDRPlay::deactivateStream(SoapySDR::Stream *stream, const int flags, const long long timeNs)
 {
-    if (flags != 0)
-    {
-        return SOAPY_SDR_NOT_SUPPORTED;
-    }
-
-    // do nothing because deactivateStream() can be called multiple times
-    return 0;
+    if (flags != 0) return SOAPY_SDR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> state(_general_state_mutex);
+    auto *s = reinterpret_cast<SoapySDRPlayStream *>(stream);
+    if (!s || _streams[s->channel] != s) return SOAPY_SDR_STREAM_ERROR;
+    return stopStreamLocked(s);
 }
 
 int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
@@ -400,27 +421,11 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
                              long long &timeNs,
                              const long timeoutUs)
 {
-    // the API requests us to wait until either the
-    // timeout is reached or the stream is activated
-    if (!streamActive)
-    {
-        using us = std::chrono::microseconds;
-        std::this_thread::sleep_for(us(timeoutUs));
-        if(!streamActive){
-            return SOAPY_SDR_TIMEOUT;
-        }
-    }
-
-    SoapySDRPlayStream *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
-    if (_streams[sdrplay_stream->channel] == 0)
-    {
-        //throw std::runtime_error("readStream stream not activated");
-        return SOAPY_SDR_NOT_SUPPORTED;
-    }
-
-    // fv
-    std::lock_guard <std::mutex> lock(sdrplay_stream->anotherMutex);
-
+    auto *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
+    std::lock_guard<std::mutex> lock(sdrplay_stream->anotherMutex);
+    if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
+    if (!sdrplay_stream->active.load()) return SOAPY_SDR_TIMEOUT;
+    flags = 0;
     // are elements left in the buffer? if not, do a new read.
     if (sdrplay_stream->nElems == 0)
     {
@@ -439,14 +444,7 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
 
     // copy into user's buff - always write to buffs[0] since each stream
     // can have only one rx/channel
-    if (useShort)
-    {
-        std::memcpy(buffs[0], sdrplay_stream->currentBuff, returnedElems * 2 * sizeof(short));
-    }
-    else
-    {
-        std::memcpy(buffs[0], (float *)(void*)sdrplay_stream->currentBuff, returnedElems * 2 * sizeof(float));
-    }
+    std::memcpy(buffs[0], sdrplay_stream->currentBuff, returnedElems * 2 * sdrplay_stream->wordShorts * sizeof(short));
 
     // bump variables for next call into readStream
     sdrplay_stream->nElems -= returnedElems;
@@ -454,7 +452,8 @@ int SoapySDRPlay::readStream(SoapySDR::Stream *stream,
     // scope lock here to update stream->currentBuff position
     {
         std::lock_guard <std::mutex> lock(sdrplay_stream->mutex);
-        sdrplay_stream->currentBuff += returnedElems * elementsPerSample * shortsPerWord;
+        sdrplay_stream->currentBuff += returnedElems * elementsPerSample * sdrplay_stream->wordShorts;
+        sdrplay_stream->health.delivered += returnedElems;
     }
 
     // return number of elements written to buff
@@ -500,59 +499,52 @@ int SoapySDRPlay::acquireReadBuffer(SoapySDR::Stream *stream,
 
     std::unique_lock <std::mutex> lock(sdrplay_stream->mutex);
 
-    // reset is issued by various settings
-    // overflow set in the rx callback thread
-    if (sdrplay_stream->reset || sdrplay_stream->overflowEvent)
+    auto *s = sdrplay_stream;
+    auto ready = [&] { return !s->active.load() || device_unavailable.load() ||
+                             s->reset.load() || s->overflowEvent || !s->ready.empty(); };
+    if (!ready()) s->cond.wait_for(lock, std::chrono::microseconds(timeoutUs), ready);
+    if (device_unavailable) return SOAPY_SDR_STREAM_ERROR;
+    if (!s->active.load()) return SOAPY_SDR_TIMEOUT;
+    const bool reset = s->reset.exchange(false);
+    if (reset || s->overflowEvent)
     {
-        // drain all buffers from the fifo
-        sdrplay_stream->tail = 0;
-        sdrplay_stream->head = 0;
-        sdrplay_stream->count = 0;
-        for (auto &buff : sdrplay_stream->buffs) buff.clear();
-        sdrplay_stream->overflowEvent = false;
-        if (sdrplay_stream->reset)
-        {
-           sdrplay_stream->reset = false;
-        }
-        else
-        {
-           SoapySDR_log(SOAPY_SDR_SSI, "O");
-           return SOAPY_SDR_OVERFLOW;
-        }
+        const bool overflow = s->overflowEvent;
+        s->overflowEvent = false;
+        s->discardQueued();
+        if (overflow) return SOAPY_SDR_OVERFLOW;
+        // Wait on the next invocation instead of publishing pre-reset data.
+        return SOAPY_SDR_TIMEOUT;
     }
-
-    // wait for a buffer to become available
-    if (sdrplay_stream->count == 0)
+    if (s->ready.empty())
     {
-        sdrplay_stream->cond.wait_for(lock, std::chrono::microseconds(timeoutUs));
-        if (sdrplay_stream->count == 0)
-        {
-           return SOAPY_SDR_TIMEOUT;
-        }
+        logStreamHealth(s);
+        return SOAPY_SDR_TIMEOUT;
     }
-
-    if (device_unavailable)
-    {
-       SoapySDR_log(SOAPY_SDR_ERROR, "Device is unavailable");
-       return SOAPY_SDR_NOT_SUPPORTED;
-    }
-
-    // extract handle and buffer
-    handle = sdrplay_stream->head;
-    // always write to buffs[0] since each stream can have only one rx/channel
-    buffs[0] = (void *)sdrplay_stream->buffs[handle].data();
+    handle = s->ready.front();
+    s->ready.pop_front();
+    s->slots[handle] = 3;
+    buffs[0] = s->buffs[handle].data();
     flags = 0;
-
-    sdrplay_stream->head = (sdrplay_stream->head + 1) % numBuffers;
-
-    // return number available
-    return (int)(sdrplay_stream->buffs[handle].size() / (elementsPerSample * shortsPerWord));
+    return static_cast<int>(s->buffs[handle].size() / (2 * s->wordShorts));
 }
 
 void SoapySDRPlay::releaseReadBuffer(SoapySDR::Stream *stream, const size_t handle)
 {
-    SoapySDRPlayStream *sdrplay_stream = reinterpret_cast<SoapySDRPlayStream *>(stream);
-    std::lock_guard <std::mutex> lockA(sdrplay_stream->mutex);
-    sdrplay_stream->buffs[handle].clear();
-    sdrplay_stream->count--;
+    auto *s = reinterpret_cast<SoapySDRPlayStream *>(stream);
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (handle < s->slots.size() && s->slots[handle] == 3)
+    {
+        s->buffs[handle].clear();
+        s->slots[handle] = 0;
+    }
+}
+
+void SoapySDRPlay::logStreamHealth(SoapySDRPlayStream *s)
+{
+    if (!s->health.shouldLog()) return;
+    SoapySDR_logf(SOAPY_SDR_WARNING,
+        "BG5JSU RX timeout: channel=%zu callbacks=%llu samples=%llu delivered=%llu dropped=%llu seq_discontinuities=%llu last_callback_ms=%lld fifo_ready=%zu",
+        s->channel, (unsigned long long)s->health.callbacks, (unsigned long long)s->health.samples,
+        (unsigned long long)s->health.delivered, (unsigned long long)s->health.dropped,
+        (unsigned long long)s->health.discontinuities, (long long)s->health.ageMs(), s->ready.size());
 }

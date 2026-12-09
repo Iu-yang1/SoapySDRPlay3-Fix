@@ -93,6 +93,9 @@ int main()
     assert(out[0]==111 && out[1999]==-222);
     assert(d.readStream(s,b,64536,flags,stamp,1000)==64536);
     assert(out[0]==333 && out[129071]==-444);
+    auto stats=d.readSetting("stream_health");
+    assert(stats.find("callbacks=2")!=std::string::npos && stats.find("read_delivered=65536")!=std::string::npos);
+    assert(stats.find("init_success=1")!=std::string::npos);
     assert(d.readStream(s,b,1,flags,stamp,1000)==SOAPY_SDR_TIMEOUT);
     // Stop/restart restores a deliberately absent callback source.
     assert(d.deactivateStream(s)==0 && stops==1 && !running);
@@ -140,7 +143,8 @@ int main()
     assert(reader.wait_for(std::chrono::milliseconds(250))==std::future_status::ready);
     assert(reader.get()==SOAPY_SDR_TIMEOUT);
     d.closeStream(s);
-    setenv("SOAPY_SDRPLAY_USB_MODE","isochronous",1);
+    d.writeSetting("usb_transfer_mode","isochronous");
+    assert(d.readSetting("usb_transfer_mode")=="isochronous");
     s=d.setupStream(SOAPY_SDR_RX,"CF32");
     assert(d.activateStream(s)==0 && dp.mode==sdrplay_api_ISOCH);
     emit(65536,16384,-8192);

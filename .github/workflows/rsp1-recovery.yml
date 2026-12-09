@@ -3,7 +3,16 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
+  aislop-review:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pinned code-quality scanner (report only)
+        run: npx --yes aislop@0.24.0 scan --json
+        continue-on-error: true
   mock-lifecycle:
     runs-on: ubuntu-24.04
     steps:

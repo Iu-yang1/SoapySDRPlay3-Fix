@@ -325,6 +325,8 @@ private:
     std::atomic_bool device_unavailable;
     std::mutex callbackMutex;
     StreamSession apiSession;
+    std::string requestedUsbMode = "auto";
+    std::string lastUsbMode;
     int stopStreamLocked(SoapySDRPlayStream *stream);
     int stopApiLocked();
     void logStreamHealth(SoapySDRPlayStream *stream);

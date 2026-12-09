@@ -377,7 +377,7 @@ int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
     cbFns.EventCbFn = _ev_callback;
     // Runtime override is read at activation. Default remains the build setting.
     const char *env = std::getenv("SOAPY_SDRPLAY_USB_MODE");
-    std::string mode = env ? env : "";
+    std::string mode = requestedUsbMode == "auto" ? (env ? env : "") : requestedUsbMode;
     if (mode.empty())
     {
 #ifdef STREAMING_USB_MODE_BULK
@@ -395,6 +395,7 @@ int SoapySDRPlay::activateStream(SoapySDR::Stream *stream, const int flags,
     // Slave devices may not expose device-level parameters.
     if (deviceParams->devParams)
         deviceParams->devParams->mode = mode == "bulk" ? sdrplay_api_BULK : sdrplay_api_ISOCH;
+    lastUsbMode = mode;
     SoapySDR_logf(SOAPY_SDR_INFO, "BG5JSU requested USB mode %s", mode.c_str());
     const int rc = apiSession.start([&]() {
         auto err = sdrplay_api_Init(device.dev, &cbFns, (void *)this);

@@ -25,6 +25,7 @@
  */
 
 #include "SoapySDRPlay.hpp"
+#include <sstream>
 
 #if defined(_M_X64) || defined(_M_IX86)
 #define strcasecmp _stricmp
@@ -1587,12 +1588,26 @@ SoapySDR::ArgInfoList SoapySDRPlay::getSettingInfo(void) const
        setArgs.push_back(HDRArg);
     }
 
+    SoapySDR::ArgInfo usbMode;
+    usbMode.key = "usb_transfer_mode";
+    usbMode.value = "auto";
+    usbMode.name = "USB transfer mode";
+    usbMode.description = "Applied on the next hardware stream activation";
+    usbMode.type = SoapySDR::ArgInfo::STRING;
+    usbMode.options = {"auto", "bulk", "isochronous"};
+    setArgs.push_back(usbMode);
     return setArgs;
 }
 
 void SoapySDRPlay::writeSetting(const std::string &key, const std::string &value)
 {
    std::lock_guard <std::mutex> lock(_general_state_mutex);
+   if (key == "usb_transfer_mode") {
+       if (value != "auto" && value != "bulk" && value != "isochronous")
+           throw std::invalid_argument("usb_transfer_mode: expected auto, bulk or isochronous");
+       requestedUsbMode = value;
+       return;
+   }
 
 #ifdef RF_GAIN_IN_MENU
    if (key == "rfgain_sel")
@@ -1836,6 +1851,30 @@ void SoapySDRPlay::writeSetting(const std::string &key, const std::string &value
 std::string SoapySDRPlay::readSetting(const std::string &key) const
 {
     std::lock_guard <std::mutex> lock(_general_state_mutex);
+    if (key == "usb_transfer_mode") return requestedUsbMode;
+    if (key == "stream_health") {
+        std::ostringstream out;
+        out << "api_running=" << apiSession.running
+            << " unavailable=" << device_unavailable.load()
+            << " init_attempts=" << apiSession.initAttempts
+            << " init_success=" << apiSession.initSuccesses
+            << " uninit_attempts=" << apiSession.uninitAttempts
+            << " uninit_success=" << apiSession.uninitSuccesses
+            << " requested_mode=" << requestedUsbMode
+            << " last_api_mode=" << lastUsbMode;
+        for (auto *s : _streams) if (s) {
+            std::lock_guard<std::mutex> streamLock(s->mutex);
+            out << " channel=" << s->channel << " active=" << s->active.load()
+                << " callbacks=" << s->health.callbacks
+                << " samples=" << s->health.samples
+                << " read_delivered=" << s->health.delivered
+                << " overflow_dropped=" << s->health.dropped
+                << " raw_sequence_discontinuities=" << s->health.discontinuities
+                << " last_callback_ms=" << s->health.ageMs()
+                << " fifo_ready=" << s->ready.size();
+        }
+        return out.str();
+    }
 
 #ifdef RF_GAIN_IN_MENU
     if (key == "rfgain_sel")

@@ -16,6 +16,12 @@ hardware release. No OpenRSP, kernel, USB controller or OpenWebRX+ changes.
   raw sequence discontinuities (not proof of RF sample loss), and ready slots.
 - Set SOAPY_SDRPLAY_USB_MODE=bulk or isochronous in the connector's process
   environment; default is selected by the original CMake option.
+  The Soapy setting usb_transfer_mode accepts auto/bulk/isochronous and
+  overrides the environment at the next full API activation (not mid-stream).
+  readSetting("stream_health") returns a live diagnostic snapshot including
+  API call counters. The snapshot must be read in the owning process; do not
+  open a second SDR client just to query it. read_delivered counts readStream
+  copies only, not direct-buffer users; overflow_dropped excludes reset drains.
 - tests/stream_health.cpp exercises the production session/health helper with
   simulated Init/Uninit failures and repeated cycles. tests/mock_api_stream.cpp
   runs the actual driver against simulated API entry points and exercises

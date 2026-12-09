@@ -39,18 +39,21 @@ struct StreamHealth
 struct StreamSession
 {
     bool running=false;
+    uint64_t initAttempts=0, initSuccesses=0, uninitAttempts=0, uninitSuccesses=0;
     template<class F> int start(F init)
     {
         if (running) return 0;
+        ++initAttempts;
         int rc = init();
-        if (!rc) running = true;
+        if (!rc) { running = true; ++initSuccesses; }
         return rc;
     }
     template<class F> int stop(F uninit)
     {
         if (!running) return 0;
+        ++uninitAttempts;
         int rc = uninit();
-        if (!rc) running = false;
+        if (!rc) { running = false; ++uninitSuccesses; }
         return rc;
     }
 };

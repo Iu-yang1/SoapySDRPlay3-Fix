@@ -26,9 +26,10 @@
 
 #include "SoapySDRPlay.hpp"
 #include <SoapySDR/Registry.hpp>
+#include <cstdio>
 
 #if !defined(_M_X64) && !defined(_M_IX86)
-#define sprintf_s(buffer, buffer_size, stringbuffer, ...) (sprintf(buffer, stringbuffer, __VA_ARGS__))
+#define sprintf_s(buffer, buffer_size, stringbuffer, ...) (std::snprintf(buffer, buffer_size, stringbuffer, __VA_ARGS__))
 #endif
 
 static std::map<std::string, SoapySDR::Kwargs> _cachedResults;
@@ -85,7 +86,7 @@ static std::vector<SoapySDR::Kwargs> findSDRPlay(const SoapySDR::Kwargs &args)
       }
       if (rspDevs[i].hwVer != SDRPLAY_RSPduo_ID)
       {
-         sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%ld %s %s", results.size(), modelName.c_str(), rspDevs[i].SerNo);
+         sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%zu %s %s", results.size(), modelName.c_str(), rspDevs[i].SerNo);
          dev["label"] = lblstr;
          results.push_back(dev);
          _cachedResults[dev["serial"]] = dev;
@@ -100,7 +101,7 @@ static std::vector<SoapySDR::Kwargs> findSDRPlay(const SoapySDR::Kwargs &args)
          const bool modeMatch = args.count("mode") == 0 or args.at("mode") == dev["mode"];
          if (modeMatch)
          {
-            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%ld %s %s - Single Tuner", results.size(), modelName.c_str(), rspDevs[i].SerNo);
+            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%zu %s %s - Single Tuner", results.size(), modelName.c_str(), rspDevs[i].SerNo);
             dev["label"] = lblstr;
             results.push_back(dev);
             _cachedResults[dev["serial"] + "@" + dev["mode"]] = dev;
@@ -112,7 +113,7 @@ static std::vector<SoapySDR::Kwargs> findSDRPlay(const SoapySDR::Kwargs &args)
          const bool modeMatch = args.count("mode") == 0 or args.at("mode") == dev["mode"];
          if (modeMatch)
          {
-            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%ld %s %s - Dual Tuner", results.size(), modelName.c_str(), rspDevs[i].SerNo);
+            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%zu %s %s - Dual Tuner", results.size(), modelName.c_str(), rspDevs[i].SerNo);
             dev["label"] = lblstr;
             results.push_back(dev);
             _cachedResults[dev["serial"] + "@" + dev["mode"]] = dev;
@@ -124,7 +125,7 @@ static std::vector<SoapySDR::Kwargs> findSDRPlay(const SoapySDR::Kwargs &args)
          const bool modeMatch = args.count("mode") == 0 or args.at("mode") == dev["mode"];
          if (modeMatch)
          {
-            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%ld %s %s - Master", results.size(), modelName.c_str(), rspDevs[i].SerNo);
+            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%zu %s %s - Master", results.size(), modelName.c_str(), rspDevs[i].SerNo);
             dev["label"] = lblstr;
             results.push_back(dev);
             _cachedResults[dev["serial"] + "@" + dev["mode"]] = dev;
@@ -136,7 +137,7 @@ static std::vector<SoapySDR::Kwargs> findSDRPlay(const SoapySDR::Kwargs &args)
          const bool modeMatch = args.count("mode") == 0 or args.at("mode") == dev["mode"];
          if (modeMatch)
          {
-            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%ld %s %s - Master (RSPduo sample rate=8Mhz)", results.size(), modelName.c_str(), rspDevs[i].SerNo);
+            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%zu %s %s - Master (RSPduo sample rate=8Mhz)", results.size(), modelName.c_str(), rspDevs[i].SerNo);
             dev["label"] = lblstr;
             results.push_back(dev);
             _cachedResults[dev["serial"] + "@" + dev["mode"]] = dev;
@@ -148,7 +149,7 @@ static std::vector<SoapySDR::Kwargs> findSDRPlay(const SoapySDR::Kwargs &args)
          const bool modeMatch = args.count("mode") == 0 or args.at("mode") == dev["mode"];
          if (modeMatch)
          {
-            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%ld %s %s - Slave", results.size(), modelName.c_str(), rspDevs[i].SerNo);
+            sprintf_s(lblstr, sizeof(lblstr), "SDRplay Dev%zu %s %s - Slave", results.size(), modelName.c_str(), rspDevs[i].SerNo);
             dev["label"] = lblstr;
             results.push_back(dev);
             _cachedResults[dev["serial"] + "@" + dev["mode"]] = dev;
